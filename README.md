@@ -62,6 +62,9 @@ python3 -m venv .venv
 - Run it from Terminal.app or iTerm. The first time, macOS asks to give the terminal Bluetooth access; allow it. If you denied it earlier, turn it on in System Settings → Privacy & Security → Bluetooth. Without it, macOS stops the program with "Aborted".
 - In the app, choose **Bluetooth LE** and pick the device. iOS may list it under your Mac's name instead of `OBDII`.
 - `--no-wifi` runs Bluetooth only.
+- Keep the name at 5 characters or fewer (default `OBDII`). A longer name doesn't fit in the advertising packet next to service FFF0.
+- The log shows each phone connecting, subscribing, sending its first command, and disconnecting. It also follows macOS's Bluetooth log (`log stream`), so a link that drops before the app sees anything still shows up, with the reason.
+- `disconnected (reason 761)` means link encryption failed (MIC failure): the iPhone and the Mac are paired, and their pairing keys no longer match. Forget the pairing on both devices (Mac: System Settings → Bluetooth; iPhone: Settings → Bluetooth), turn Bluetooth off and on on the iPhone, and try again.
 
 > **Use WiFi for long fault reports.** Over Bluetooth, macOS sometimes drops notification packets when a reply is long (for example a module with 30+ codes). The app then shows that module with fewer or no codes. Short replies and live data work fine over Bluetooth.
 
@@ -127,7 +130,8 @@ python3 obdsim.py [options]
 | `--host 0.0.0.0` | Address to listen on |
 | `--ble` | Also advertise as a Bluetooth LE adapter (needs `bless`) |
 | `--no-wifi` | Don't start the WiFi server |
-| `--name OBDII` | Bluetooth device name |
+| `--name OBDII` | Bluetooth device name (5 characters or fewer) |
+| `--no-link-log` | Don't follow macOS's Bluetooth log for phone connect/disconnect events |
 | `--elm-version "ELM327 v1.5"` | What `ATZ`/`ATI` reports (default `ELM327 v2.2`) |
 | `--log FILE` | Also write the log to this file (default `obdsim.log`; `--log ""` turns it off) |
 | `-q` | Don't log every command |

@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import logging
 import os
+import re
 import socket
 import sys
 
@@ -81,7 +82,101 @@ BLE_LAYOUTS = [
 ]
 
 
-async def run_ble(car, name, retry=False):
+def _short(uuid):
+    """'0000FFF1-0000-1000-8000-00805F9B34FB' -> 'FFF1'."""
+    base = "-0000-1000-8000-00805f9b34fb"
+    return uuid[4:8].upper() if len(uuid) == 36 and uuid.lower().endswith(base) else uuid
+
+
+async def watch_subscriptions(server, state):
+    """Log when a phone subscribes to / unsubscribes from our notify characteristics.
+
+    CoreBluetooth has no 'connected' callback for a peripheral; subscribing is the first
+    thing a GATT client does that we can see, and an unsubscribe also happens when the
+    link drops."""
+    subs = server.peripheral_manager_delegate._central_subscriptions   # filled by bless
+    prev = {}
+    while True:
+        try:
+            cur = {c: set(chars) for c, chars in list(subs.items())}
+        except RuntimeError:            # changed by the CoreBluetooth thread mid-copy
+            await asyncio.sleep(0.1)
+            continue
+        for c in cur.keys() - prev.keys():
+            log.info("BLE: phone %s connected, subscribed to %s", c[:8],
+                     ", ".join(sorted(_short(u) for u in cur[c])))
+        for c in prev.keys() - cur.keys():
+            log.info("BLE: phone %s unsubscribed (app disconnected or the link dropped)", c[:8])
+        if not cur:
+            state["got_write"] = False
+        prev = cur
+        await asyncio.sleep(0.5)
+
+
+# bluetoothd log lines about LE links (macOS unified log). These show connections that
+# fail before the app reaches GATT, e.g. stale pairing keys between iPhone and Mac.
+_LINK_FILTERS = ("Incoming LE Connection complete", "LE Link disconnected",
+                 "Encryption is now enabled")
+_ADDR = re.compile(r"(?:address |\()(?:Public|Random) ([0-9A-F]{2}(?::[0-9A-F]{2}){5})")
+_REASON = re.compile(r"with reason (\d+)")
+_LINK_HINTS = {
+    "761": "encryption failed (MIC failure): the phone's pairing keys for this Mac are stale. "
+           "Forget the pairing on both devices (Mac: System Settings > Bluetooth; phone: "
+           "Settings > Bluetooth), toggle Bluetooth on the phone, then retry",
+}
+
+
+def parse_link_line(line, peers):
+    """Turn one bluetoothd log line into a message for our log, or None.
+
+    peers: addresses of phones that connected to us (we are the peripheral); updated here."""
+    m = _ADDR.search(line)
+    if not m:
+        return None
+    addr = m.group(1)
+    if "Incoming LE Connection complete" in line:
+        if "with status 0" not in line:
+            return None
+        peers.add(addr)
+        return "BLE link: %s connected to the Mac" % addr
+    if addr not in peers:
+        return None                     # a link the Mac opened itself (headphones, etc.)
+    if "Encryption is now enabled" in line:
+        return "BLE link: %s encrypted (pairing keys OK)" % addr
+    if "LE Link disconnected" in line:
+        peers.discard(addr)
+        r = _REASON.search(line)
+        reason = r.group(1) if r else "?"
+        msg = "BLE link: %s disconnected (reason %s)" % (addr, reason)
+        if reason in _LINK_HINTS:
+            msg += " -> " + _LINK_HINTS[reason]
+        return msg
+    return None
+
+
+async def watch_link():
+    """Follow bluetoothd's log so link-level failures show up in our log too."""
+    pred = 'process == "bluetoothd" AND (%s)' % " OR ".join(
+        'eventMessage CONTAINS "%s"' % f for f in _LINK_FILTERS)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "/usr/bin/log", "stream", "--style", "compact", "--predicate", pred,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    except OSError as e:
+        log.info("BLE: link logging unavailable (%s)", e)
+        return
+    peers = set()
+    try:
+        async for raw in proc.stdout:
+            msg = parse_link_line(raw.decode(errors="ignore"), peers)
+            if msg:
+                (log.warning if "->" in msg else log.info)(msg)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+
+
+async def run_ble(car, name, retry=False, link_log=True):
     try:
         from bless import (BlessServer, GATTAttributePermissions,
                            GATTCharacteristicProperties)
@@ -131,10 +226,18 @@ async def run_ble(car, name, retry=False):
             log.info("BLE: %d packets had to be resent (link is busy)", stats["retries"])
             stats["retries"] = 0
 
+    state = {"got_write": False}
+
     def on_write(characteristic, value, **kwargs):
-        layout = write_to_layout.get(str(characteristic.uuid).lower())
+        uuid = str(getattr(characteristic, "uuid", "?")).lower()
+        layout = write_to_layout.get(uuid)
         if layout is None:
+            log.warning("BLE: ignored a write to characteristic %s", _short(uuid))
             return
+        if not state["got_write"]:
+            state["got_write"] = True
+            log.info("BLE: phone is sending commands on %s (replies on %s)",
+                     _short(layout[1]), _short(layout[2]))
         buf["data"] += bytes(value)
         while b"\r" in buf["data"]:
             line, buf["data"] = buf["data"].split(b"\r", 1)
@@ -161,7 +264,13 @@ async def run_ble(car, name, retry=False):
 
     await server.start()
     log.info("Bluetooth LE ELM327 advertising as '%s' (services FFF0 and FFE0)", name)
-    await asyncio.Event().wait()
+    if len(name) > 5:
+        log.warning("BLE: names longer than 5 characters don't fit in the advertising packet "
+                    "next to service FFF0; the phone may not see '%s'", name)
+    watchers = [watch_subscriptions(server, state)]
+    if link_log:
+        watchers.append(watch_link())
+    await asyncio.gather(*watchers, asyncio.Event().wait())
 
 
 # ---------------------------------------------------------------- console
@@ -226,6 +335,8 @@ def main():
     ap.add_argument("--name", default="OBDII", help="BLE device name")
     ap.add_argument("--ble-retry", action="store_true",
                     help="resend BLE packets macOS refuses (experimental; can make Car Scanner fail)")
+    ap.add_argument("--no-link-log", action="store_true",
+                    help="don't follow macOS's Bluetooth log for phone connect/disconnect events")
     ap.add_argument("--vin", default=None, help="VIN to report (overrides the scenario's VIN)")
     ap.add_argument("--dtc", default="", help="stored DTCs, comma separated (e.g. P0301,P0420)")
     ap.add_argument("--pending", default="", help="pending DTCs, comma separated")
@@ -269,7 +380,7 @@ def main():
         if not a.no_wifi:
             tasks.append(asyncio.ensure_future(run_tcp(car, a.host, a.port)))
         if a.ble:
-            tasks.append(asyncio.ensure_future(run_ble(car, a.name, a.ble_retry)))
+            tasks.append(asyncio.ensure_future(run_ble(car, a.name, a.ble_retry, not a.no_link_log)))
         if not tasks:
             ap.error("nothing to run: enable WiFi or --ble")
         if sys.stdin.isatty():
